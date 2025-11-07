@@ -12,6 +12,7 @@ This module implements a hierarchical memory management system for KV cache:
 import functools
 import threading
 import time
+import torch
 from collections import defaultdict
 from typing import Dict, List, Optional
 
@@ -353,3 +354,316 @@ class KVCacheManager:
         blocks_from_reserved_blocks = len(self.reserved_blocks)
         return (blocks_from_full_pages + blocks_from_avail_pages +
                 blocks_from_reserved_blocks)
+
+class KvCacheStats:
+    def __init__(self):
+        self.max_num_blocks: int = 0
+        self.free_num_blocks: int = 0
+        self.used_num_blocks: int = 0
+        self.toks_per_block: int = 0
+        self.alloc_total_blocks: int = 0
+        self.alloc_new_blocks: int = 0
+        self.reused_blocks: int = 0
+        self.missed_blocks: int = 0
+        self.cache_hit_rate: float = 0.0
+        self.num_free_blocks_per_window_size: Dict[int, int] = {}
+        self.allocated_bytes: int = 0
+        
+class KVCacheManagerForTRTLLM(KVCacheManager):
+    def __init__(
+        self,
+        num_blocks: int,
+        block_size: int,
+        cell_size: int,
+        num_layers: int,
+        tp_size: int = 1,
+        async_sched: bool = False,
+        reserve_null_block: bool = False,
+        cross_kv: bool = False
+    ):
+        super().__init__(num_blocks, block_size, cell_size, num_layers,
+                         tp_size=tp_size, async_sched=async_sched,
+                         reserve_null_block=reserve_null_block)
+        # tokens per block and cell size already encoded in base constructor arguments
+        self.tokens_per_block = block_size
+        self.cell_size = cell_size
+        # block_mem_size = tokens_per_block * cell_size (bytes per block per layer)
+        self.block_mem_size = self.tokens_per_block * self.cell_size
+        self.kv_factor = 2  # assume KV by default; set to 1 for K-only models if needed
+
+        # single pool PoC metadata
+        self.pools: list[dict] = []
+        self._backing_tensors: list[torch.Tensor] = []
+        self.request_to_block_ids: dict[int, list[int]] = {}
+        self.layer_to_pool_tensor: Optional[torch.Tensor] = None
+        self.num_pools = 0
+        self.max_num_blocks = getattr(self, "num_blocks", 0)
+
+        # Properties expected by tensorrt_llm ResourceManager / KVCacheCreator
+        # - max_blocks_per_seq: maximum number of KV blocks a single sequence may use
+        # - max_blocks_per_window: conservative default per-window blocks (used by some heuristics)
+        # Provide conservative defaults based on configured num_blocks.
+        self.max_blocks_per_seq = int(getattr(self, "num_blocks", 0))
+        self.max_blocks_per_window = int(getattr(self, "num_blocks", 0))
+        # toks_per_block alias (some callers read this name)
+        self.toks_per_block = int(getattr(self, "tokens_per_block", 0))
+        self.cross_kv = cross_kv
+
+    def allocate_pools(self, useUvm: bool):
+        """
+        Create a single primary backing buffer that covers all layers and blocks.
+        The buffer is a raw byte tensor on CUDA. Keep reference to avoid GC.
+        If register_kv_tensors has already provided pools, skip creating new backing.
+        """
+        # If kv tensors already registered by alloc_kv_cache, do nothing here.
+        if getattr(self, "_registered_kv", False):
+            return
+
+        num_blocks = self.num_blocks
+        num_layers = self.num_layers
+
+        # total bytes = num_blocks * block_mem_size * num_layers
+        total_bytes = int(num_blocks * self.block_mem_size * num_layers)
+        # create uint8 tensor to represent raw backing memory; use CUDA for device pointer
+        device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+        primary = torch.empty(total_bytes, dtype=torch.uint8, device=device)
+        # keep reference
+        self._backing_tensors = [primary]
+
+        pool = {
+            "primary_tensor": primary,
+            "secondary_tensor": None,
+            "num_layers": num_layers,
+            "num_blocks": num_blocks,
+            "layer_indices": list(range(num_layers)),
+            "alloc_map": {},  # request_id -> list of allocated global block indices
+        }
+        self.pools = [pool]
+        self.num_pools = 1
+
+        # build layer->pool mapping (cpu int32 (pool_idx, layer_idx_in_pool))
+        mapping = torch.zeros((num_layers, 2), dtype=torch.int32, device="cpu")
+        for li in range(num_layers):
+            mapping[li, 0] = 0  # pool 0
+            mapping[li, 1] = li  # layer index within pool
+        self.layer_to_pool_tensor = mapping
+        # not registered via alloc_kv_cache
+        self._registered_kv = False
+
+    def release_pools(self):
+        # release references so memory can be freed
+        self._backing_tensors.clear()
+        self.pools = []
+        self.num_pools = 0
+        self.layer_to_pool_tensor = torch.empty((0, 2), dtype=torch.int32, device="cpu")
+
+    def get_block_pool_pointers(self) -> torch.Tensor:
+        """
+        Return cpu int64 tensor shape (num_pools, 2) with primary/secondary addresses.
+        Primary is device pointer (data_ptr) of CUDA tensor; secondary set to 0 in PoC.
+        """
+        out = torch.zeros((self.num_pools, 2), dtype=torch.int64, device="cpu")
+        for i, p in enumerate(self.pools):
+            prim = p.get("primary_tensor", None)
+            sec = p.get("secondary_tensor", None)
+            # Prefer a stored base pointer (from storage) to avoid per-layer view issues.
+            base_ptr = p.get("primary_base_ptr", None)
+            if base_ptr is not None:
+                out[i, 0] = int(base_ptr)
+            else:
+                out[i, 0] = int(prim.storage().data_ptr()) if prim is not None else 0
+            out[i, 1] = int(sec.storage().data_ptr()) if (sec is not None and hasattr(sec, "storage")) else 0
+        return out
+
+    def get_block_scale_pool_pointers(self) -> torch.Tensor:
+        # PoC: no scale pools
+        return torch.empty((0,), dtype=torch.int64, device="cpu")
+
+    def get_layer_to_pool_mapping(self) -> torch.Tensor:
+        return self.layer_to_pool_tensor if self.layer_to_pool_tensor is not None else torch.empty((0,2), dtype=torch.int32, device="cpu")
+
+    # ---- allocation / request API ----
+    def add_sequence(self, request_id: int, input_length: int, beamWidth: int, request_obj=None):
+        """
+        Allocate blocks for a new sequence. Use base alloc() which returns global block indices.
+        Store mapping in pool.alloc_map and in request_to_block_ids.
+        """
+        need_blocks = (input_length + self.tokens_per_block - 1) // self.tokens_per_block
+        alloced = self.alloc(need_blocks)
+        if alloced is None:
+            raise RuntimeError("KV allocation failed: no blocks available")
+        # store list of global block indices
+        self.request_to_block_ids[request_id] = alloced
+        # for single pool PoC, store directly
+        self.pools[0]["alloc_map"][request_id] = alloced
+
+    def add_token(self, request_id: int):
+        """
+        Allocate one more block for request when it grows.
+        """
+        alloced = self.alloc(1)
+        if alloced is None:
+            raise RuntimeError("KV allocation failed for add_token")
+        prev = self.request_to_block_ids.get(request_id, [])
+        prev.extend(alloced)
+        self.request_to_block_ids[request_id] = prev
+        self.pools[0]["alloc_map"][request_id] = prev
+
+    @synchronized
+    def remove_sequence(self, request_id: int, request: object = None, pin_on_release: bool = False):
+        """
+        Remove sequence bookkeeping and free its allocated blocks.
+        Safe to call even if request_id is unknown.
+        """
+        # Pop from request mapping
+        blocks = self.request_to_block_ids.pop(request_id, None)
+        # Remove from pool alloc maps
+        for pool in self.pools:
+            if request_id in pool.get("alloc_map", {}):
+                pool["alloc_map"].pop(request_id, None)
+        # Free the blocks back to allocator
+        if blocks:
+            try:
+                self.free(blocks)
+            except Exception as e:
+                logger.error(f"Error freeing blocks for request {request_id}: {e}")
+        # nothing to return
+
+    def get_cache_block_ids(self, request_id: int, window_size: int):
+        bk = self.request_to_block_ids.get(request_id, [])
+        # return nested list [[block_ids_per_window]] for compatibility
+        return [bk]
+
+    def get_batch_cache_block_ids(self, request_ids: list[int], window_size: int):
+        return [[self.request_to_block_ids.get(rid, [])] for rid in request_ids]
+
+    def copy_batch_block_offsets(self, output: torch.Tensor, requestIds: list[int], beamWidth: int, offset: int):
+        """
+        Fill output (cpu int32) with tk::KVCacheIndex underlying indices according to TRT layout.
+
+        Assumptions for PoC:
+        - Single pool (self.pools[0]) that covers all layers.
+        - alloc() returned global indices in range [0, num_blocks * num_layers - 1],
+          we decompose idx -> (pool_block_idx = idx % num_blocks, layerIdxInPool = idx // num_blocks).
+        - output shape: (num_pools, batch*beam, kv_factor, max_blocks)
+        """
+        assert output.device.type == "cpu"
+        assert output.dtype == torch.int32
+        num_pools, total_slots, kvf, max_blocks = output.shape
+        assert num_pools == self.num_pools
+        batch_size = len(requestIds)
+        # Allow the output buffer to be larger than the sub-batch we're filling.
+        # The caller may supply a bigger buffer and use `offset` to place results.
+        needed_slots = batch_size * beamWidth + offset
+        if total_slots < needed_slots:
+            logger.warning(
+                f"copy_batch_block_offsets: output has {total_slots} slots but need at least {needed_slots}; "
+                "will truncate requests to fit."
+            )
+            # compute how many requests we can actually write given total_slots and offset
+            effective_batch_size = max(0, (total_slots - offset) // beamWidth)
+        else:
+            effective_batch_size = batch_size
+
+        pool = self.pools[0]
+        pool_num_layers = pool["num_layers"]
+        num_blocks = pool["num_blocks"]
+
+        # zero out output
+        output.zero_()
+
+        for b_idx, rid in enumerate(requestIds[:effective_batch_size]):
+            slot_base = b_idx * beamWidth + offset
+            # defensive check: ensure slot_base within output range
+            if slot_base >= total_slots:
+                logger.warning(f"slot_base {slot_base} >= total_slots {total_slots}, skipping request {rid}")
+                continue
+            assigned = pool["alloc_map"].get(rid, [])
+            for fieldIdx in range(kvf):  # 0:K, 1:V
+                for blk_pos, global_idx in enumerate(assigned):
+                    if blk_pos >= max_blocks:
+                        break
+                    pool_block_idx = int(global_idx % num_blocks)
+                    layerIdxInPool = int(global_idx // num_blocks)
+                    underlying = int(pool_block_idx * (pool_num_layers * self.kv_factor) + layerIdxInPool * self.kv_factor + fieldIdx)
+                    if slot_base < total_slots:
+                        output[0, slot_base, fieldIdx, blk_pos] = underlying
+                    else:
+                        # should not happen due to effective_batch_size calculation,
+                        # but keep safe guard to avoid IndexError.
+                        logger.debug(f"Skipping write: slot_base {slot_base} out of range")
+        return
+    
+    @synchronized
+    def get_kv_cache_stats(self) -> 'KvCacheStats':
+        """
+        Return a KvCacheStats snapshot describing current allocation/usage.
+        This provides minimal but useful metrics for integration with TRT-LLM.
+        """
+        stats = KvCacheStats()
+        # total configured blocks
+        stats.max_num_blocks = getattr(self, "num_blocks", 0)
+        # currently free blocks (approx)
+        try:
+            stats.free_num_blocks = int(self.available_size())
+        except Exception:
+            stats.free_num_blocks = 0
+        # currently used/allocated blocks
+        try:
+            stats.used_num_blocks = int(self._get_num_alloced_blocks())
+        except Exception:
+            stats.used_num_blocks = 0
+        # tokens per block if present
+        stats.toks_per_block = int(getattr(self, "tokens_per_block", 0))
+        # allocation counters (best-effort, detailed counters not tracked here)
+        stats.alloc_total_blocks = stats.used_num_blocks
+        stats.alloc_new_blocks = 0
+        stats.reused_blocks = 0
+        stats.missed_blocks = 0
+        # hit rate not tracked at this layer
+        stats.cache_hit_rate = 0.0
+        # per-window free blocks not tracked here; leave empty
+        stats.num_free_blocks_per_window_size = {}
+        # approximate allocated bytes
+        try:
+            stats.allocated_bytes = int(stats.used_num_blocks * getattr(self, "block_mem_size", 0))
+        except Exception:
+            stats.allocated_bytes = 0
+        return stats
+
+    def register_kv_tensors(self, kv_tensors: List[torch.Tensor]):
+        """
+        Register per-layer kv_tensors returned by alloc_kv_cache.
+        kv_tensors: list of length num_layers, each tensor shape (num_blocks, 2, block_size) on CUDA.
+        We keep references and build a single pool that uses the underlying storage base pointer.
+        """
+        if not kv_tensors:
+            raise ValueError("register_kv_tensors requires non-empty kv_tensors list")
+        # keep references to avoid GC
+        self._backing_tensors = list(kv_tensors)
+        # determine base pointer from first tensor's storage (works for views into contiguous buffer)
+        try:
+            primary_base_ptr = int(self._backing_tensors[0].storage().data_ptr())
+        except Exception:
+            # fallback to data_ptr of tensor (less preferred)
+            primary_base_ptr = int(self._backing_tensors[0].data_ptr())
+
+        pool = {
+            "primary_tensor": self._backing_tensors[0],
+            "primary_base_ptr": primary_base_ptr,
+            "secondary_tensor": None,
+            "num_layers": self.num_layers,
+            "num_blocks": self.num_blocks,
+            "layer_indices": list(range(self.num_layers)),
+            "alloc_map": {},
+        }
+        self.pools = [pool]
+        self.num_pools = 1
+        # build layer mapping (cpu int32)
+        mapping = torch.zeros((self.num_layers, 2), dtype=torch.int32, device="cpu")
+        for li in range(self.num_layers):
+            mapping[li, 0] = 0
+            mapping[li, 1] = li
+        self.layer_to_pool_tensor = mapping
+        self._registered_kv = True
+
