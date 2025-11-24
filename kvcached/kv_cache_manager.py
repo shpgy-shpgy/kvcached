@@ -384,12 +384,19 @@ class KVCacheManagerForTRTLLM(KVCacheManager):
         super().__init__(num_blocks, block_size, cell_size, num_layers,
                          tp_size=tp_size, async_sched=async_sched,
                          reserve_null_block=reserve_null_block)
+        
+        print(f"KVCacheManager init: block_size={block_size}, cell_size={cell_size}, "
+          f"num_blocks={num_blocks}, num_layers={num_layers}")
+        
         # tokens per block and cell size already encoded in base constructor arguments
         self.tokens_per_block = block_size
         self.cell_size = cell_size
         # block_mem_size = tokens_per_block * cell_size (bytes per block per layer)
         self.block_mem_size = self.tokens_per_block * self.cell_size
         self.kv_factor = 2  # assume KV by default; set to 1 for K-only models if needed
+        
+        print(f"Calculated: tokens_per_block={self.tokens_per_block}, "
+          f"block_mem_size={self.block_mem_size}")
 
         # single pool PoC metadata
         self.pools: list[dict] = []
@@ -410,24 +417,41 @@ class KVCacheManagerForTRTLLM(KVCacheManager):
         self.cross_kv = cross_kv
 
     def allocate_pools(self, useUvm: bool):
-        """
-        Create a single primary backing buffer that covers all layers and blocks.
-        The buffer is a raw byte tensor on CUDA. Keep reference to avoid GC.
-        If register_kv_tensors has already provided pools, skip creating new backing.
-        """
-        # If kv tensors already registered by alloc_kv_cache, do nothing here.
         if getattr(self, "_registered_kv", False):
             return
-
+        
+        # 检查设备共享内存限制
+        device_props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        max_shared_mem = device_props.max_shared_memory_per_block
+        logger.info(f"Device max shared memory per block: {max_shared_mem} bytes")
+        
         num_blocks = self.num_blocks
         num_layers = self.num_layers
+        
+        if max_shared_mem < 100000:  # 小于100KB的设备限制
+            logger.warning(f"Device has limited shared memory ({max_shared_mem} bytes). "
+                          "Consider reducing attention head size or sequence length.")
 
-        # total bytes = num_blocks * block_mem_size * num_layers
+        # 详细的计算日志
+        print(f"Pool allocation: num_blocks={num_blocks}, num_layers={num_layers}")
+        print(f"tokens_per_block={self.tokens_per_block}, cell_size={self.cell_size}")
+        
         total_bytes = int(num_blocks * self.block_mem_size * num_layers)
-        # create uint8 tensor to represent raw backing memory; use CUDA for device pointer
+        print(f"Total pool size: {total_bytes} bytes "
+            f"({total_bytes / (1024*1024):.2f} MB)")
+        
+        # 检查是否会导致内存不足
+        if total_bytes > 2 * 1024 * 1024 * 1024:  # 2GB
+            print(f"WARNING: Large pool allocation: {total_bytes / (1024*1024*1024):.2f} GB")
+        
         device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
         primary = torch.empty(total_bytes, dtype=torch.uint8, device=device)
-        # keep reference
+        
+        # 检查实际分配的内存
+        print(f"Allocated tensor: shape={primary.shape}, device={primary.device}, "
+            f"dtype={primary.dtype}")
+        print(f"Tensor data pointer: {primary.data_ptr()}")
+        
         self._backing_tensors = [primary]
 
         pool = {
@@ -463,14 +487,21 @@ class KVCacheManagerForTRTLLM(KVCacheManager):
         Primary is device pointer (data_ptr) of CUDA tensor; secondary set to 0 in PoC.
         """
         out = torch.zeros((self.num_pools, 2), dtype=torch.int64, device="cpu")
+        print(f"get_block_pool_pointers: num_pools={len(self.pools)}")
         for i, p in enumerate(self.pools):
             prim = p.get("primary_tensor", None)
             sec = p.get("secondary_tensor", None)
             # Prefer a stored base pointer (from storage) to avoid per-layer view issues.
             base_ptr = p.get("primary_base_ptr", None)
+            # print("**********primary_base_ptr:", base_ptr," prim:", prim)
             if base_ptr is not None:
+                print(f"  pool {i}: primary_base_ptr={base_ptr}")
                 out[i, 0] = int(base_ptr)
             else:
+                if prim is not None:
+                    print(f"  pool {i}: primary_tensor storage data_ptr={prim.storage().data_ptr()}")
+                else:
+                    print(f"  pool {i}: primary_tensor is None")
                 out[i, 0] = int(prim.storage().data_ptr()) if prim is not None else 0
             out[i, 1] = int(sec.storage().data_ptr()) if (sec is not None and hasattr(sec, "storage")) else 0
         return out
@@ -482,19 +513,32 @@ class KVCacheManagerForTRTLLM(KVCacheManager):
     def get_layer_to_pool_mapping(self) -> torch.Tensor:
         return self.layer_to_pool_tensor if self.layer_to_pool_tensor is not None else torch.empty((0,2), dtype=torch.int32, device="cpu")
 
-    # ---- allocation / request API ----
     def add_sequence(self, request_id: int, input_length: int, beamWidth: int, request_obj=None):
-        """
-        Allocate blocks for a new sequence. Use base alloc() which returns global block indices.
-        Store mapping in pool.alloc_map and in request_to_block_ids.
-        """
+        # 计算实际需要的块数
         need_blocks = (input_length + self.tokens_per_block - 1) // self.tokens_per_block
+        
+        print(f"add_sequence: request_id={request_id}, input_length={input_length}, "
+            f"tokens_per_block={self.tokens_per_block}, need_blocks={need_blocks}")
+        
+        # 检查是否有足够的块
+        available_blocks = self.available_size()
+        if need_blocks > available_blocks:
+            print(f"ERROR: Not enough blocks. Need {need_blocks}, available {available_blocks}")
+            raise RuntimeError("KV allocation failed: no blocks available")
+        
         alloced = self.alloc(need_blocks)
         if alloced is None:
+            print(f"ERROR: alloc() returned None for {need_blocks} blocks")
             raise RuntimeError("KV allocation failed: no blocks available")
-        # store list of global block indices
+        
+        print(f"Allocated blocks for request {request_id}: {alloced}")
+        
+        # 存储beam宽度信息
+        if not hasattr(self, 'request_beam_widths'):
+            self.request_beam_widths = {}
+        self.request_beam_widths[request_id] = beamWidth
+        
         self.request_to_block_ids[request_id] = alloced
-        # for single pool PoC, store directly
         self.pools[0]["alloc_map"][request_id] = alloced
 
     def add_token(self, request_id: int):
@@ -537,63 +581,56 @@ class KVCacheManagerForTRTLLM(KVCacheManager):
     def get_batch_cache_block_ids(self, request_ids: list[int], window_size: int):
         return [[self.request_to_block_ids.get(rid, [])] for rid in request_ids]
 
-    def copy_batch_block_offsets(self, output: torch.Tensor, requestIds: list[int], beamWidth: int, offset: int):
-        """
-        Fill output (cpu int32) with tk::KVCacheIndex underlying indices according to TRT layout.
-
-        Assumptions for PoC:
-        - Single pool (self.pools[0]) that covers all layers.
-        - alloc() returned global indices in range [0, num_blocks * num_layers - 1],
-          we decompose idx -> (pool_block_idx = idx % num_blocks, layerIdxInPool = idx // num_blocks).
-        - output shape: (num_pools, batch*beam, kv_factor, max_blocks)
-        """
-        assert output.device.type == "cpu"
-        assert output.dtype == torch.int32
+    def copy_block_offsets(self, output: torch.Tensor, outputSlotOffset: int, request_id: int) -> int:
+        assigned = self.request_to_block_ids.get(request_id, [])
+        
         num_pools, total_slots, kvf, max_blocks = output.shape
-        assert num_pools == self.num_pools
-        batch_size = len(requestIds)
-        # Allow the output buffer to be larger than the sub-batch we're filling.
-        # The caller may supply a bigger buffer and use `offset` to place results.
-        needed_slots = batch_size * beamWidth + offset
-        if total_slots < needed_slots:
-            logger.warning(
-                f"copy_batch_block_offsets: output has {total_slots} slots but need at least {needed_slots}; "
-                "will truncate requests to fit."
-            )
-            # compute how many requests we can actually write given total_slots and offset
-            effective_batch_size = max(0, (total_slots - offset) // beamWidth)
-        else:
-            effective_batch_size = batch_size
-
         pool = self.pools[0]
         pool_num_layers = pool["num_layers"]
         num_blocks = pool["num_blocks"]
-
-        # zero out output
-        output.zero_()
-
-        for b_idx, rid in enumerate(requestIds[:effective_batch_size]):
-            slot_base = b_idx * beamWidth + offset
-            # defensive check: ensure slot_base within output range
-            if slot_base >= total_slots:
-                logger.warning(f"slot_base {slot_base} >= total_slots {total_slots}, skipping request {rid}")
-                continue
-            assigned = pool["alloc_map"].get(rid, [])
-            for fieldIdx in range(kvf):  # 0:K, 1:V
+        block_bytes = self.tokens_per_block  # 每个块的字节数
+        
+        # 添加边界检查
+        max_possible_index = num_blocks * pool_num_layers * self.kv_factor
+        print(f"Debug: max_possible_index={max_possible_index}, num_blocks={num_blocks}, pool_num_layers={pool_num_layers}")
+        
+        for beam_idx in range(1): 
+            for x_idx in range(kvf):
                 for blk_pos, global_idx in enumerate(assigned):
                     if blk_pos >= max_blocks:
                         break
+                    
                     pool_block_idx = int(global_idx % num_blocks)
-                    layerIdxInPool = int(global_idx // num_blocks)
-                    underlying = int(pool_block_idx * (pool_num_layers * self.kv_factor) + layerIdxInPool * self.kv_factor + fieldIdx)
-                    if slot_base < total_slots:
-                        output[0, slot_base, fieldIdx, blk_pos] = underlying
-                    else:
-                        # should not happen due to effective_batch_size calculation,
-                        # but keep safe guard to avoid IndexError.
-                        logger.debug(f"Skipping write: slot_base {slot_base} out of range")
-        return
+                    layer_idx_in_pool = int(global_idx // num_blocks)
+                    
+                    # 添加边界检查
+                    if pool_block_idx >= num_blocks:
+                        print(f"ERROR: pool_block_idx {pool_block_idx} >= num_blocks {num_blocks}")
+                        continue
+                    if layer_idx_in_pool >= pool_num_layers:
+                        print(f"ERROR: layer_idx_in_pool {layer_idx_in_pool} >= pool_num_layers {pool_num_layers}")
+                        continue
+                    
+                    underlying = int(pool_block_idx * (pool_num_layers * self.kv_factor) + 
+                                layer_idx_in_pool * self.kv_factor + x_idx)*block_bytes
+                    
+                    # 最终边界检查
+                    if underlying >= max_possible_index:
+                        print(f"ERROR: underlying index {underlying} >= max_possible_index {max_possible_index}")
+                        continue
+                    
+                    slot_idx = outputSlotOffset + beam_idx
+                    if slot_idx < total_slots:
+                        output[0, slot_idx, x_idx, blk_pos] = underlying
+        
+        return min(len(assigned), max_blocks)        
     
+    def copy_batch_block_offsets(self, output: torch.Tensor, requestIds: list[int], beamWidth: int, offset: int):
+        for b_idx, rid in enumerate(requestIds):
+            slot_base = b_idx * beamWidth + offset
+            self.copy_block_offsets(output, slot_base, rid)
+
+            
     @synchronized
     def get_kv_cache_stats(self) -> 'KvCacheStats':
         """
@@ -642,6 +679,7 @@ class KVCacheManagerForTRTLLM(KVCacheManager):
         # keep references to avoid GC
         self._backing_tensors = list(kv_tensors)
         # determine base pointer from first tensor's storage (works for views into contiguous buffer)
+        # print("**********self._backing_tensors[0]:",self._backing_tensors[0])
         try:
             primary_base_ptr = int(self._backing_tensors[0].storage().data_ptr())
         except Exception:
@@ -666,4 +704,149 @@ class KVCacheManagerForTRTLLM(KVCacheManager):
             mapping[li, 1] = li
         self.layer_to_pool_tensor = mapping
         self._registered_kv = True
+        
+    def validate_memory_layout(self):
+        if not self.pools:
+            print("ERROR: No pools allocated")
+            return False
+        
+        pool = self.pools[0]
+        num_blocks = pool["num_blocks"]
+        num_layers = pool["num_layers"]
+        
+        # 检查全局索引范围
+        max_global_index = num_blocks * num_layers - 1
+        for request_id, blocks in self.request_to_block_ids.items():
+            for block in blocks:
+                if block > max_global_index:
+                    print(f"ERROR: Request {request_id} has invalid block {block}, max is {max_global_index}")
+                    return False
+        
+        print(f"Memory layout validation passed: {num_blocks} blocks × {num_layers} layers")
+        return True
+    
+    def check_gpu_memory(self):
+        """检查GPU内存状态"""
+        if torch.cuda.is_available():
+            free, total = torch.cuda.mem_get_info()
+            print(f"GPU memory: free={free / (1024**3):.2f}GB, "
+                f"total={total / (1024**3):.2f}GB, "
+                f"used={(total - free) / (1024**3):.2f}GB")
+            
+            # 检查我们的分配是否会超出限制
+            required_memory = self.num_blocks * self.block_mem_size * self.num_layers
+            if required_memory > free:
+                print(f"ERROR: Required {required_memory / (1024**3):.2f}GB "
+                    f"but only {free / (1024**3):.2f}GB available")
+                return False
+        return True
+
+class _BlockManagerShim:
+    """
+    Lightweight Python-side BlockManager shim for exposing pool / layer mapping
+    information to callers (e.g. the C++ adapter). This is intentionally small:
+    - num_pools: int
+    - num_layers: int
+    - num_blocks_in_pool(pool_idx) -> int
+    - pool_num_layers(pool_idx) -> int
+    - get_layer_to_pool_mapping() -> torch.Tensor (cpu int32 (pool_idx, layer_idx_in_pool))
+    - get_pool_primary_base_ptrs() -> list[int] (primary base ptr per pool; 0 if unknown)
+    """
+    def __init__(self, kv: "KVCacheManagerForTRTLLM"):
+        self._kv = kv
+
+    @property
+    def num_pools(self) -> int:
+        return getattr(self._kv, "num_pools", 0)
+
+    @property
+    def num_layers(self) -> int:
+        return getattr(self._kv, "num_layers", 0)
+
+    def num_blocks_in_pool(self, pool_idx: int) -> int:
+        try:
+            return int(self._kv.pools[pool_idx].get("num_blocks", 0))
+        except Exception:
+            return 0
+
+    def pool_num_layers(self, pool_idx: int) -> int:
+        try:
+            return int(self._kv.pools[pool_idx].get("num_layers", 0))
+        except Exception:
+            return 0
+
+    def get_layer_to_pool_mapping(self) -> torch.Tensor:
+        # return cpu int32 tensor of shape (num_layers, 2) or empty tensor
+        if getattr(self._kv, "layer_to_pool_tensor", None) is None:
+            return torch.empty((0, 2), dtype=torch.int32, device="cpu")
+        return self._kv.layer_to_pool_tensor
+
+    def get_pool_primary_base_ptrs(self) -> list[int]:
+        out = []
+        for p in getattr(self._kv, "pools", []):
+            base_ptr = p.get("primary_base_ptr", None)
+            if base_ptr is not None:
+                out.append(int(base_ptr))
+            else:
+                prim = p.get("primary_tensor", None)
+                try:
+                    if prim is not None and hasattr(prim, "storage"):
+                        out.append(int(prim.storage().data_ptr()))
+                    elif prim is not None and hasattr(prim, "data_ptr"):
+                        out.append(int(prim.data_ptr()))
+                    else:
+                        out.append(0)
+                except Exception:
+                    out.append(0)
+        return out
+
+    def get_pool_secondary_base_ptrs(self) -> list[int]:
+        out = []
+        for p in getattr(self._kv, "pools", []):
+            sec = p.get("secondary_tensor", None)
+            try:
+                if sec is not None and hasattr(sec, "storage"):
+                    out.append(int(sec.storage().data_ptr()))
+                elif sec is not None and hasattr(sec, "data_ptr"):
+                    out.append(int(sec.data_ptr()))
+                else:
+                    out.append(0)
+            except Exception:
+                out.append(0)
+        return out
+
+# Attach a Python-accessible BlockManager to KVCacheManagerForTRTLLM
+def _kvcachemanager_get_block_manager(self) -> _BlockManagerShim:
+    """
+    Return a lightweight BlockManager shim exposing pool/layer mapping and base
+    pointers. Intended for use by the pybind adapter (PyKVCacheAdapter) which
+    can accept a Python object and extract needed info if direct C++ casting
+    is not possible.
+    """
+    return _BlockManagerShim(self)
+
+import importlib
+
+def _kvcachemanager_get_block_manager(self):
+    """
+    Return a pybind-wrapped std::shared_ptr<BlockManager> by calling the C++ factory.
+    Falls back to returning the shim if factory is unavailable.
+    """
+    try:
+        py_module = importlib.import_module("tensorrt_llm.batch_manager.kv_cache_manager")
+        make_bm = getattr(py_module, "make_block_manager_from_shim", None)
+        if make_bm is None:
+            # factory not exposed — return shim for adapters that can handle it
+            return _BlockManagerShim(self)
+        shim = _BlockManagerShim(self)
+        # pass tokens_per_block from this manager
+        tokens_per_block = int(self.tokens_per_block) if hasattr(self, "tokens_per_block") else int(1)
+        # call factory; returns pybind-wrapped shared_ptr<BlockManager>
+        return make_bm(shim, tokens_per_block)
+    except Exception:
+        # On any failure, fall back to shim so existing code can still introspect
+        return _BlockManagerShim(self)
+
+# bind method to the class
+KVCacheManagerForTRTLLM.get_block_manager = _kvcachemanager_get_block_manager
 
